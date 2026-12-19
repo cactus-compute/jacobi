@@ -6,7 +6,7 @@ Repository: https://github.com/cactus-compute/jacobi
 Documentation: https://cactus-compute.github.io/jacobi/
 Concise index: https://cactus-compute.github.io/jacobi/llms.txt
 License: Apache-2.0
-Crate: `jacobi` v0.1.9 (Rust edition 2024, MSRV 1.85)
+Crate: `jacobi` v0.1.10 (Rust edition 2024, MSRV 1.85)
 
 ---
 

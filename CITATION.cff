@@ -7,6 +7,6 @@ authors:
     given-names: Henry
 repository-code: "https://github.com/cactus-compute/jacobi"
 url: "https://cactus-compute.github.io/jacobi/"
-version: "0.1.9"
+version: "0.1.10"
 date-released: "2026-12-19"
 license: Apache-2.0
