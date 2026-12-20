@@ -1402,6 +1402,50 @@ mod fmha_tests {
         (docs, chunks)
     }
 
+    fn output_window_mask(
+        b: usize,
+        t: usize,
+        docs: &[(usize, usize, usize)],
+        chunks: &[Vec<usize>],
+        window: usize,
+    ) -> (Tensor, Tensor) {
+        let (mut doc, mut pre, mut chunk) =
+            (vec![-1i32; b * t], vec![false; b * t], vec![0; b * t]);
+        let mut split = vec![false; b * t];
+        for (i, (&(s0, p, l), lens)) in docs.iter().zip(chunks).enumerate() {
+            doc[s0..s0 + l].fill(i as i32);
+            pre[s0..s0 + p].fill(true);
+            split[s0..s0 + l].fill(lens.len() > 1);
+            let mut at = s0;
+            for (c, &n) in lens.iter().enumerate() {
+                chunk[at..at + n].fill(c);
+                at += n;
+            }
+        }
+        let mut allowed = vec![false; b * t * t];
+        for row in 0..b {
+            for i in 0..t {
+                for j in 0..t {
+                    let (qi, kj) = (row * t + i, row * t + j);
+                    let same = doc[qi] >= 0 && doc[qi] == doc[kj];
+                    let seen = if pre[qi] {
+                        pre[kj]
+                            && chunk[kj] <= chunk[qi]
+                            && (!split[qi] || j > i || i - j < window)
+                    } else {
+                        j <= i && i - j < window
+                    };
+                    allowed[(row * t + i) * t + j] = same && seen;
+                }
+            }
+        }
+        let keep: Vec<bool> = doc.iter().map(|&d| d >= 0).collect();
+        (
+            Tensor::from_bool(&allowed, &[b, 1, t, t]),
+            Tensor::from_bool(&keep, &[b, t, 1, 1]),
+        )
+    }
+
     /// `[B, 1, T, T]` mask of chunked prefix-LM attention, built token by token.
     fn chunked_mask(
         b: usize,
@@ -1830,6 +1874,107 @@ mod fmha_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_matches_dense_mask() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(29);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        for window in [2, 6, 16] {
+            let mask = output_window_mask(b, t, &docs, &chunks, window);
+            for band in [0, 8] {
+                let layout = Documents::chunked_in_room(
+                    b,
+                    t,
+                    &docs,
+                    &chunks,
+                    band,
+                    0,
+                    &[(16, 6), (64, 4)],
+                    &[(16, 6), (64, 4)],
+                    &[(8, 16), (64, 8)],
+                )
+                .with_output_window(window);
+                let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+                for (name, err) in ["out", "dq", "dk", "dv"]
+                    .iter()
+                    .zip(relative_errors(&dense, &windowed))
+                {
+                    assert!(err < 1e-4, "output window {window}, band {band}: {name} mismatch {err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_bf16_random_layouts() {
+        let _ = crate::runtime::default_engine();
+        for (seed, t) in [(11u64, 128usize), (13, 256), (17, 1024)] {
+            crate::rng::manual_seed(seed);
+            let b = 2;
+            let (docs, chunks) = random_chunked_case(b, t, seed);
+            let n = docs.len();
+            for window in [4, 32, 256] {
+                let mask = output_window_mask(b, t, &docs, &chunks, window);
+                for band in [0, 16] {
+                    let layout = Documents::chunked_in_room(
+                        b,
+                        t,
+                        &docs,
+                        &chunks,
+                        band,
+                        0,
+                        &[(16, n), (t, n)],
+                        &[(16, n), (t, n)],
+                        &[(8, b * t / 2), (64, b * t / 8), (t, n)],
+                    )
+                    .with_output_window(window);
+                    let (dense, windowed) =
+                        chunked_pair((b, t, 4, 2, 64), &mask, &layout, Dtype::BF16);
+                    let errors = relative_errors(&dense, &windowed);
+                    eprintln!(
+                        "output window bf16 on {:?}, seed {seed}, t {t}, window {window}, band {band}: relative errors (out, dq, dk, dv) {errors:?}",
+                        crate::runtime::backend_name()
+                    );
+                    for (name, err) in ["out", "dq", "dk", "dv"].iter().zip(errors) {
+                        assert!(
+                            err < 3e-2,
+                            "seed {seed}, window {window}, band {band}: output window bf16 {name} mismatch {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flash_attention_documents_output_window_wide_is_chunked() {
+        let _ = crate::runtime::default_engine();
+        crate::rng::manual_seed(31);
+        let (b, t) = (2, 64);
+        let (docs, chunks) = chunked_case();
+        let mask = chunked_mask(b, t, &docs, &chunks, 0);
+        let layout = Documents::chunked_in_room(
+            b,
+            t,
+            &docs,
+            &chunks,
+            8,
+            0,
+            &[(16, 6), (64, 4)],
+            &[(16, 6), (64, 4)],
+            &[(8, 16), (64, 8)],
+        )
+        .with_output_window(256);
+        let (dense, windowed) = chunked_pair((b, t, 4, 2, 16), &mask, &layout, Dtype::F32);
+        for (name, err) in ["out", "dq", "dk", "dv"]
+            .iter()
+            .zip(relative_errors(&dense, &windowed))
+        {
+            assert!(err < 1e-4, "wide output window: {name} mismatch {err}");
         }
     }
 
@@ -2410,6 +2555,18 @@ impl Documents {
         )
     }
 
+    pub fn with_output_window(&self, window: usize) -> Self {
+        assert!(window >= 2, "an output window of {window} tokens: want at least 2");
+        let mut out = self.clone();
+        let chunks = out
+            .chunks
+            .as_mut()
+            .expect("an output window needs a chunked layout");
+        assert_eq!(chunks.window, 0, "an output window on a windowed layout");
+        chunks.reach = window;
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn windowed<C: AsRef<[usize]>>(
         batch: usize,
@@ -2562,6 +2719,7 @@ impl Documents {
                 causal_maps: maps(&causal_b, None),
                 later_maps: maps(&later_b, Some(reversed.as_slice())),
                 window,
+                reach: 0,
             }),
         }
     }
@@ -2625,6 +2783,7 @@ pub(crate) struct PrefixChunks {
     pub(crate) causal_maps: Vec<RaggedMaps>,
     pub(crate) later_maps: Vec<RaggedMaps>,
     pub(crate) window: usize,
+    pub(crate) reach: usize,
 }
 
 /// Where a layout's queries and keys sit, for merging several cuDNN calls by their softmax
@@ -3119,11 +3278,13 @@ impl ChunkedCall {
         dt: Dtype,
         scale: f64,
         window: usize,
+        reach: usize,
     ) -> Self {
         let [b, t, h_q, h_kv, d, d_v] = shape;
         let rows = segments.rows();
         let row_len = b * t / rows;
         let (causal, band) = match (window, part) {
+            (0, Part::Causal) => (true, reach),
             (0, _) => (part != Part::Whole, 0),
             (w, Part::Causal) => (true, w),
             (w, Part::Whole) => (true, w / 2 + 1),
@@ -3250,7 +3411,16 @@ fn chunked_documents_attention(
         (&chunks.later, &chunks.later_maps, Part::Later),
     ] {
         for (segs, m) in layouts.iter().zip(maps) {
-            calls.push(ChunkedCall::new(segs, m, part, shape, dt, scale_val, chunks.window));
+            calls.push(ChunkedCall::new(
+                segs,
+                m,
+                part,
+                shape,
+                dt,
+                scale_val,
+                chunks.window,
+                chunks.reach,
+            ));
         }
     }
     let total = b * t;
@@ -3408,6 +3578,12 @@ fn chunked_dense_attention(
         let near = (&qp - &kp).abs().le_scalar((chunks.window / 2) as f64);
         in_prefix = in_prefix.logical_and(&near);
         after_prefix = after_prefix.logical_and(&(&qp - &kp).lt_scalar(chunks.window as f64));
+    }
+    if chunks.reach > 0 {
+        let near = (&qp - &kp).lt_scalar(chunks.reach as f64);
+        let open = at_q(&chunks.whole).logical_or(&kp.gt(&qp)).logical_or(&near);
+        in_prefix = in_prefix.logical_and(&open);
+        after_prefix = after_prefix.logical_and(&near);
     }
     let allowed = same.logical_and(&in_prefix.logical_or(&after_prefix));
     let out = flash_attention_masked(
